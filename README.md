@@ -60,6 +60,11 @@ An empty value falls back to the defaults. Exporting needs Godot's export templa
 
 Give `smoke_args` (e.g. `["--", "--smoke"]`, for a game that has a self-test behind that) and each build that can run on this machine (the Windows ones on Windows, the Linux ones on Linux) is run headless from a copy, with its log kept, after building and before anything is uploaded. A build that exits non-zero, runs past `smoke_timeout` seconds (900 by default), or logs an `ERROR:` or `SCRIPT ERROR:` line stops everything. `smoke_ignore` is a list of regexes for log lines that are not to count.
 
+# Platform Particulars
+
+## Steam
+Steam builds are sent simultaneously across multiple depots. Failures building for one depot mean that the whole upload fails, to avoid getting out of sync. After the upload step the script will open steamworks to the correct page so that you can do the needful manual labor. Keep in mind that steam is a very secure and picky platform, so you will almost certainly need to re-enter your password and do some form of MFA to get your builds sent in. This script should only be run manually and that is why.
+
 ## Patreon and SubscribeStar
 
 Neither has an API to upload a file or make a post with, so these are by hand, made quick: give `patreon_post_url` and/or `subscribestar_post_url` (the page you post from), and after the other uploads the full game's builds are zipped into `builds/release/` (`<name>-<version>-windows.zip`, `-linux.zip`; `release_name` sets the name, the project's name otherwise) and the pages are opened in your browser for you to attach them to a post.

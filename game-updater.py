@@ -3,6 +3,10 @@
 Game Updater: Build & Deploy for Godot 4, from Linux or Windows.
 Supports Itch.io and Steam, plus a cut-down demo (on Steam, or on the same itch page, and in the browser
 there too), and packages the full game for Patreon and SubscribeStar.
+
+Steam uploads each app's depots as ONE build (a single VDF, one run_app_build), so a release is all-or-nothing.
+Every build is verified before anything is uploaded: stale binaries are refused, and demo builds have their PCK
+checked for withheld files. See the README for the config keys and the demo/itch/Patreon sections.
 """
 
 import os, sys, json, subprocess, shutil, re, struct, time, argparse, shlex, webbrowser, tempfile
@@ -16,7 +20,7 @@ GODOT_ID = "org.godotengine.Godot"
 PRESETS = ["Windows", "Linux"]
 DEMO_PRESETS = {p: f"{p} Demo" for p in PRESETS}  # export presets the demo is built from
 WEB_DEMO_PRESET = "Web Demo"  # the demo for the browser, on itch
-VERSION_FMT = "%Y.%m.%d.%H"
+VERSION_FMT = "%Y.%m.%d.%H%M"  # per-minute, so two releases in the same hour don't share a version
 TEMPLATE = {
     "itch_username": "USER", "itch_project_slug": "SLUG",
     "steam_username": "STEAM_USER", "steam_app_id": "APP", "steam_windows_depot_id": "WIN_DEPOT", "steam_linux_depot_id": "LNX_DEPOT",
@@ -105,9 +109,12 @@ def steamcmd_path(cfg):
     return str(Path.home() / ".steam" / "steamcmd" / "steamcmd.sh")
 
 def run(cmd, interactive=False):
+    """Run a command, echoing it first; any non-zero exit aborts the whole script. interactive is accepted for
+    call-site clarity (steamcmd wants a tty for its login) but currently changes nothing: todo(update): actually
+    inherit the parent's stdin for interactive calls."""
     print(f"> {(' ').join(cmd)}")
     try:
-        subprocess.run(cmd, check=True, stdin=None if not interactive else None)
+        subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError as e:
         print(f"ERROR: {e}"); sys.exit(1)
 
@@ -313,33 +320,37 @@ def deploy_by_hand(label, url, zips):
     except Exception as e:
         print(f"Could not open a browser ({e}). Go to: {url}")
 
-def deploy_steam(label, steam, export_paths, root, steamcmd):
+def deploy_steam(label, steam, export_paths, root, steamcmd, version):
     print(f"\n--- DEPLOYING TO {label.upper()} ---")
     if not WINDOWS: os.chmod(steamcmd, 0o755)
 
     for preset, reason in steam["skipped_depots"].items():
         print(f"Skipping {preset} depot ({reason}).")
 
+    # One VDF holding every depot, so all OSes land in a single Steam build: one login, one BuildID, and either
+    # every depot is there or none is. A per-depot upload would leave a half-updated build to fix by hand in
+    # the Steamworks UI, and would set the public branch once per depot; this avoids both.
+    lines = [
+        '"BuildDescription"',
+        '{',
+        f'    "appid" "{steam["app_id"]}"',
+        f'    "desc" "{version}"',
+        '    "Depots"',
+        '    {',
+    ]
     for preset, depot_id in steam["depots"].items():
-        os_name = preset.lower().replace(" ", "_")
         folder = Path(export_paths[preset]).parent
         if not folder.exists():
-            print(f"Error: Folder {folder} not found."); continue
+            # Hard fail rather than skip: with one build for all depots, silently dropping one would publish a
+            # build that is missing a whole platform, which is exactly the half-uploaded state we're avoiding.
+            print(f"ERROR: Folder {folder} not found, so this upload is refused (a missing depot would break the single build)."); sys.exit(1)
         if not WINDOWS:
+            # steamcmd can't read what it can't traverse; make the folder and its files world-readable.
             os.chmod(folder, 0o755)
             for item in folder.iterdir():
                 if item.is_file(): os.chmod(item, 0o755)
-
-        vdf_path = root / f"steam_build_{os_name}.vdf"
         rel_folder = folder.relative_to(root).as_posix() if folder.is_relative_to(root) else folder.as_posix()
-
-        # Generate VDF
-        lines = [
-            '"BuildDescription"',
-            '{',
-            f'    "appid" "{steam["app_id"]}"',
-            '    "Depots"',
-            '    {',
+        lines += [
             f'        "{depot_id}"',
             '        {',
             '            "filemapping"',
@@ -349,33 +360,28 @@ def deploy_steam(label, steam, export_paths, root, steamcmd):
             f'                "recursive" "1"',
             '            }',
             '        }',
-            '    }',
-            '}'
         ]
-        vdf_path.write_text('\n'.join(lines) + '\n')
-        print(f"Generated VDF: {vdf_path}")
+    lines += ['    }', '}']
 
-        # 1. Upload the build
-        cmd_upload = [steamcmd, "+login", steam["username"], f"+run_app_build {vdf_path}", "+quit"]
-        print(f"Uploading {os_name}...")
-        run(cmd_upload, interactive=True)
+    vdf_path = root / f"{label.lower().replace(' ', '_')}_build.vdf"
+    vdf_path.write_text('\n'.join(lines) + '\n')
+    print(f"Generated VDF: {vdf_path}")
 
-        # 2. Assign to Default Branch
-        # This command sets the MOST RECENTLY UPLOADED build for this depot to the specified branch
-        print(f"Assigning latest build to branch 'public'...")
-        cmd_branch = [steamcmd, "+login", steam["username"], "+set_default_branch public", "+quit"]
-        run(cmd_branch, interactive=True)
+    # One run_app_build uploads every depot as a single build. We deliberately do NOT run `set_default_branch`
+    # per depot afterwards (the old flow did): you set this one build live yourself on the Builds page below.
+    print(f"Uploading {', '.join(steam['depots'])} as build '{version}'...")
+    run([steamcmd, "+login", steam["username"], f"+run_app_build {vdf_path}", "+quit"], interactive=True)
 
-    # Final Step: Open the Steamworks Depots page for you to activate
+    # Final Step: open the Steamworks Builds page for you to set this one build live
     print("\n--- FINAL STEP ---")
-    print("Uploads complete! The builds are uploaded but NOT yet active.")
-    print("Opening Steamworks Depots page to assign the build to the 'public' branch...")
+    print(f"Upload complete! Build '{version}' is uploaded (all depots together) but NOT yet active.")
+    print("Opening the Steamworks Builds page so you can set it live on the default branch...")
 
     url = f"https://partner.steamgames.com/apps/builds/{steam['app_id']}/depots"
     try:
         webbrowser.open(url)
         print(f"Opened: {url}")
-        print("Click 'Set as Default' for the latest build in the list.")
+        print("Click 'Set as Default' for this build to make it live.")
     except Exception as e:
         print(f"Could not open browser automatically: {e}")
         print(f"Go to: {url} manually.")
@@ -484,18 +490,32 @@ def main():
     except (KeyboardInterrupt, EOFError):
         print("\nAborted. Nothing was built or uploaded."); sys.exit(1)
 
-    # 4. Build
-    content = proj.read_text()
-    content = re.sub(r'(config/version\s*=\s*)"[^"]*"', r'\1"' + version + '"', content)
-    if 'config/version' not in content: content += f'\nconfig/version = "{version}"\n'
+    # 4. Build. Stamp the version into project.godot first, keeping the original so we can put it back if the
+    # build fails or is interrupted (otherwise the file would claim a version that was never uploaded).
+    original = proj.read_text()
+    content = re.sub(r'(config/version\s*=\s*)"[^"]*"', r'\1"' + version + '"', original)
+    if 'config/version' not in content:
+        # No version yet: insert one in a properly-formed [application] section. Appending a bare line at EOF
+        # (the old behaviour) produced a key outside any section, which Godot ignores.
+        if "[application]\n" not in content: content += "\n[application]\n"
+        content = content.replace("[application]\n", f'[application]\n\nconfig/version="{version}"\n', 1)
     proj.write_text(content)
 
     print("\n--- BUILDING ---")
     build_start = time.time() - 2  # slack for coarse filesystem timestamps
-    for preset, out in export_paths.items():
-        run(godot_cmd + ["--headless", "--quit", "--export-release", preset, out])
-        if not Path(out).exists():
-            print(f"FAIL: {out} not created. No export templates for this Godot? Editor > Manage Export Templates."); sys.exit(1)
+    try:
+        for preset, out in export_paths.items():
+            run(godot_cmd + ["--headless", "--quit", "--export-release", preset, out])
+            if not Path(out).exists():
+                print(f"FAIL: {out} not created. No export templates for this Godot? Editor > Manage Export Templates."); sys.exit(1)
+            # Godot can report success yet leave last run's binary on disk. If the output is older than this
+            # build started it wasn't rebuilt, so refuse it rather than upload a stale exe as the new version.
+            # build_start has 2 s of slack above to absorb coarse filesystem timestamps.
+            if Path(out).stat().st_mtime < build_start: print(f"FAIL: {out} was not rebuilt (it is left over from an earlier run)"); sys.exit(1)
+    except (SystemExit, KeyboardInterrupt):
+        # Any failure or Ctrl+C in the build loop lands here: undo the version stamp so nothing on disk claims a
+        # release that never shipped, then re-raise so the script still exits abnormally.
+        proj.write_text(original); print(f"Build failed: restored the previous version in {proj.name}. Nothing was uploaded."); raise
     print("Builds complete.")
 
     # Nothing gets uploaded anywhere until every build is known to be clean
@@ -524,7 +544,7 @@ def main():
 
     # 6. Deploy Steam (full game, then demo)
     for label in ["Steam", "Steam Demo"]:
-        if label in targets: deploy_steam(label, targets[label], export_paths, root, steamcmd)
+        if label in targets: deploy_steam(label, targets[label], export_paths, root, steamcmd, version)
         elif label in skipped: print(f"\n--- SKIPPING {label.upper()} ({skipped[label]}) ---")
 
     # 7. Patreon and SubscribeStar: the full game zipped, and the pages opened to post it
