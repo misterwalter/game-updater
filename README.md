@@ -21,6 +21,10 @@ Latest version is best, but whatever version you have is probably fine. There's 
 
 Future platforms (gog.com, epic, etc) may come online with time, once I expand to those stores as well.
 
+## Several itch accounts
+
+butler keeps one login per itch account, named after `itch_username`: `~/.config/itch/butler_creds_<itch_username>` (butler's `-i`). The first run for an account on a machine opens butler's login in the browser: sign in there as that account, not whichever one the browser had open. Before building, the script asks itch whether that login can upload to the page, and stops if it can't. To redo a login, delete its file and run again.
+
 ## Steam demos
 
 Got a demo app on Steam? Add `steam_demo_app_id` plus `steam_demo_windows_depot_id` / `steam_demo_linux_depot_id` to `game_config.json`. Then in Godot (Project > Export) duplicate your `Windows` and `Linux` presets as `Windows Demo` and `Linux Demo`, and give each one:

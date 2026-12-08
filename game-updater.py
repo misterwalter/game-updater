@@ -108,6 +108,29 @@ def steamcmd_path(cfg):
     if WINDOWS: return shutil.which("steamcmd") or r"C:\steamcmd\steamcmd.exe"
     return str(Path.home() / ".steam" / "steamcmd" / "steamcmd.sh")
 
+def butler_identity(username):
+    """butler's saved login for this itch username, one file per account (butler's -i), so each project uploads as
+    the account that owns its page: ~/.config/itch/butler_creds_<username>, beside butler's own butler_creds."""
+    return Path.home() / ".config" / "itch" / f"butler_creds_{username}"
+
+def check_itch_login(butler_path, username, target):
+    """Log butler in as `username` if this machine has no login saved for it yet, then make sure that account can
+    upload to `target`, before anything is built. Stops on failure: the wrong account would only fail after building."""
+    identity = butler_identity(username)
+    if not identity.exists():
+        print()
+        print(f"butler has no login saved for the itch account '{username}' on this machine.")
+        print(f"Log in AS '{username}' in the browser that opens (sign out of any other itch account there first).")
+        identity.parent.mkdir(parents=True, exist_ok=True)
+        run([butler_path, "login", "-i", str(identity)])
+    print(f"> {butler_path} status {target} -i {identity}")
+    result = subprocess.run([butler_path, "status", target, "-i", str(identity)], capture_output=True, text=True)
+    if result.returncode != 0:
+        print((result.stdout + result.stderr).strip())
+        print(f"ERROR: the itch login saved for '{username}' can't upload to {target}.")
+        print(f"  Was the browser signed into another account? Delete {identity} and run again to log in afresh.")
+        sys.exit(1)
+
 def run(cmd, interactive=False):
     """Run a command, echoing it first; any non-zero exit aborts the whole script. interactive is accepted for
     call-site clarity (steamcmd wants a tty for its login) but currently changes nothing: todo(update): actually
@@ -415,6 +438,8 @@ def main():
     butler_path = shutil.which("butler")
     if any(t.startswith("Itch") for t in targets) and not butler_path:
         print("ERROR: Itch is configured but 'butler' was not found on PATH."); sys.exit(1)
+    itch_target = next((targets[t]["target"] for t in ["Itch", "Itch Demo", "Itch Web Demo"] if t in targets), None)
+    if itch_target: check_itch_login(butler_path, cfg_value(cfg, "itch_username"), itch_target)
     steamcmd = steamcmd_path(cfg)
     if any(t.startswith("Steam") for t in targets) and not Path(steamcmd).exists():
         print(f"ERROR: Steam is configured but SteamCMD was not found at {steamcmd} (set steamcmd_path)."); sys.exit(1)
@@ -538,7 +563,7 @@ def main():
             for preset in ITCH_PRESETS[label]:
                 if preset in export_paths and Path(export_paths[preset]).exists():
                     folder = Path(export_paths[preset]).parent
-                    run([butler_path, "push", str(folder), f"{targets[label]['target']}:{ITCH_CHANNELS[preset]}", f"--userversion={version}"])
+                    run([butler_path, "push", str(folder), f"{targets[label]['target']}:{ITCH_CHANNELS[preset]}", f"--userversion={version}", "-i", str(butler_identity(cfg_value(cfg, "itch_username")))])
         elif label in skipped:
             print(f"\n--- SKIPPING {label.upper()} ({skipped[label]}) ---")
 
